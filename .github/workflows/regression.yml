@@ -1,0 +1,53 @@
+name: Isolated memory regression
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test installation, project sharing and removal in temporary homes
+        run: |
+          git cat-file -e ee297875d9c4f73dbbf62f8793c7a769fce5f604:codex_memory.py
+          python -I test_codex_memory.py -v
+      - name: Check Windows PowerShell installation and JSON handoff
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'Memory Demo'
+          $env:HOME = $env:USERPROFILE
+          $env:CODEX_HOME = Join-Path $env:USERPROFILE '.codex'
+          $env:CLAUDE_CONFIG_DIR = Join-Path $env:USERPROFILE '.claude'
+          $env:OBSIDIAN_VAULT = Join-Path $env:USERPROFILE 'Notes'
+          $cli = Join-Path $env:USERPROFILE '.local\bin\agent-memory.py'
+          $f = [IO.Path]::GetTempFileName()
+          try {
+            Copy-Item -LiteralPath codex_memory.py -Destination $f -Force
+            python -I $f install --clients codex,claude,gemini
+            if ($LASTEXITCODE -ne 0) { throw 'Install failed' }
+          } finally { Remove-Item -LiteralPath $f -Force }
+          python -I $cli doctor
+          if ($LASTEXITCODE -ne 0) { throw 'Registration failed' }
+          $OutputEncoding = [Text.UTF8Encoding]::new($false)
+          '{"Goal":"跨客户端交接"}' | python -I $cli save --json
+          if ($LASTEXITCODE -ne 0) { throw 'Save failed' }
+          $result = python -I $cli load --json | ConvertFrom-Json
+          if ($result.context -notlike '*跨客户端交接*') { throw 'Restore failed' }
+          python -I $cli uninstall
+          if (Test-Path -LiteralPath $cli) { throw 'Removal failed' }
