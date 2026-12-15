@@ -2,6 +2,71 @@
 
 **English** · [简体中文](./README.zh-CN.md) · [Copy the handoff template](./current.md)
 
+Save a short Markdown handoff when Codex finishes a response. Bring the relevant notes back when you reopen a project. Read and edit them in Obsidian or any text editor.
+
+[Download v0.1.0](https://github.com/RobinStack99/codex-obsidian-memory/releases/tag/v0.1.0) · [Inspect the source](./codex_memory.py) · [Jump to the walkthrough](#the-handoff-that-matters)
+
+## Install in one command
+
+Use Bash or Zsh on **macOS or Linux** with Python 3.9+, curl and shasum. Git is recommended. Run this **from the project you want to enable**, using a persistent Python installation. The command verifies the versioned download before running it. No package manager, API key or administrator access is needed.
+
+```sh
+(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.1.0/codex_memory.py -o "$f" && echo "d8c71c6fafff45f892445e58e8c8811c208d79bad5cc2589e0ff177116f0f0be  $f" | shasum -a 256 -c - && python3 -I "$f" install)
+```
+
+1. Restart Codex. In the CLI, open `/hooks` and review the three new commands before trusting them. See [Codex hook review](https://developers.openai.com/codex/hooks/). The installer never grants itself trust.
+2. Open `~/Codex Memory Vault` as a vault in Obsidian. If `OBSIDIAN_VAULT` was set during the first install, open that directory instead.
+3. In the same project, try a handoff. Notes appear under `Codex Memory/projects/<name>-<hash>/` after the first meaningful save.
+
+```sh
+~/.local/bin/codex-memory doctor
+printf '%s\n' 'Goal: Explain the missing CSV row' 'Status: Page two is empty' 'Next: Check the cursor fields' | ~/.local/bin/codex-memory save
+~/.local/bin/codex-memory load
+```
+
+<details>
+<summary>Custom vault, offline install, updates and removal</summary>
+
+Download [codex_memory.py](./codex_memory.py) and inspect it. From your project, run the following with your own source and vault paths. You can also use this method without curl or shasum.
+
+```sh
+python3 -I ~/Downloads/codex_memory.py install --vault "$HOME/Notes" --project "$PWD"
+```
+
+| Command after `~/.local/bin/codex-memory` | Action |
+| --- | --- |
+| `status` | Show the project folder and opt-in status. |
+| `doctor` | Inspect file integrity, hook registration and vault permissions. Trust is checked separately in Codex. |
+| `enable` / `disable` | Turn memory on or off for the current project. Keep notes. |
+| `save` / `load` | Pipe in labeled lines or print the bounded context. |
+| `uninstall` | Remove the managed commands, CLI and settings. Keep the vault and configuration backups. |
+
+To update, rerun the desired version's installer from an enabled project. It merges commands into `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`) and keeps settings and dated backups in `$CODEX_HOME/codex-obsidian-memory/`. If an older private memory hook or an unrelated executable conflicts, installation stops. Back up existing notes and resolve the conflict manually. This version does not migrate legacy notebooks.
+
+</details>
+
+## What gets saved?
+
+Only opted-in project roots participate. On `Stop`, the script looks for labeled lines in the final assistant reply. Without labels, it uses up to two eligible lines as status. On `PreCompact`, it can read the tail of a local Codex session file for a recent assistant response. If usable text is missing, it skips the save. The transcript format can change. Use `save` for a deliberate checkpoint.
+
+| Example labels | Destination |
+| --- | --- |
+| `Goal:`, `Status:`, `Risk:`, `Design:`, `Next:` | Current handoff and dated session |
+| `Project:`, `Completed:`, `Version:` | Project background and progress |
+| `Architecture:`, `File:`, `Stack:`, `Pattern:` | Architecture notes |
+| `ADR:`, `Incident:` | Separate decision and incident records |
+
+English and Chinese labels work. The generated headings are English. Reserve `ADR:` for an accepted decision. Use one `Incident:` per handoff to associate `Impact:`, `Cause:`, `Fix:` and `Verification:` unambiguously.
+
+> [!WARNING]
+> The script makes no network requests. Restored text **can reach your model provider** through Codex. Filters are best effort. Use a private vault outside the project and disable memory before sensitive tasks. Project IDs depend on the local path. Moving a checkout requires enabling it again. Different branches of the same checkout share notes.
+
+**Release status** · v0.1.0 is a preview. The [isolated tests](./test_codex_memory.py) are included and have not been run for this release.
+
+---
+
+## The handoff that matters
+
 > Where did I stop? What do I know for sure? If I open just one file today, which one should it be?
 
 I switch between Java projects a lot. I'll spend an afternoon tracking down a bug, get pulled into another task, and come back days later. Git can tell me which lines I changed. What if I spent that afternoon ruling out two hypotheses and changed nothing?
@@ -9,8 +74,6 @@ I switch between Java projects a lot. I'll spend an afternoon tracking down a bu
 I connected Codex to a few local Python scripts that save short Markdown notes in my Obsidian vault. When I start a new session, the first thing Codex reads from that vault is a single page called `current.md`. **I want the next session to pick up at the first unanswered question.**
 
 For a small task, that page may be all I need. Other investigations span several releases. The code changes, a proposal gets rejected, a new constraint emerges. In those cases the most useful part of an old note is often the sample data and a pointer to the evidence. The part most likely to mislead me is yesterday's conclusion.
-
-This repository contains the article and a [handoff template](./current.md). You can try the workflow with the two prompts at the end, without installing my scripts or giving Codex access to your vault.
 
 ## The row that went missing
 
@@ -87,7 +150,7 @@ That last row is conditional. A fix proposed during debugging can look like an a
 Here's the layout of a project in my Obsidian vault.
 
 ```text
-Codex Memory/projects/example-export/
+Codex Memory/projects/example-export-<hash>/
 ├── current.md          Goal, evidence, blockers, and next step
 ├── project.md          Scope and background
 ├── progress.md         Completed milestones and releases
@@ -107,15 +170,15 @@ The moment I'm interrupted is exactly when I'm most likely to forget to write a 
 | --- | --- |
 | `SessionStart` | Identify the project, read the current task first, and return a short context excerpt to Codex. |
 | `PreCompact` | Save a checkpoint before the conversation is compacted. |
-| `Stop` | At the end of a response, try to save. Skip empty input and closely spaced saves. |
+| `Stop` | At the end of a response, try to save. Skip empty input and recent duplicates. |
 
 These hooks are part of my local setup. Installing Obsidian alone won't enable them.
 
-**How do I keep projects separate?** The script looks for the Git root and falls back to the working directory. If a folder with the same name already has notes, it checks the path and Git remote, adding a short hash to the project ID when needed. Branches in the same repository can still share a handoff. I check the branch and uncommitted changes before trusting it.
+**How do I keep projects separate?** The script finds the Git root, falling back to the current directory, and adds a hash of its absolute path to the project name. Branches in one checkout can share notes, so I check the branch and uncommitted changes when I resume.
 
 **How do I write summaries?** The save script uses rules to extract recent, relevant lines. It recognizes labels for goals, status, open questions, and next steps, and filters out tool output and likely secrets. It can't judge whether a technical conclusion is correct. A file lock coordinates writers, and each file is replaced atomically. That protects against partial files. Two tasks running in parallel can still update the same handoff in succession.
 
-**Why might a note be missing?** If the last save was for this project and happened less than 120 seconds ago, my script skips the current `Stop` save. This avoids a redundant entry when a response ends just after compaction. It can also miss a key finding added during those two minutes. That's when I add a note by hand.
+**What happens if two hooks fire together?** The original script skipped every Stop save for 120 seconds after a checkpoint. That could drop a new finding. The standalone tool compares the extracted content as well. If that content changed, it saves the new checkpoint immediately.
 
 ## How much history should a new session read?
 
