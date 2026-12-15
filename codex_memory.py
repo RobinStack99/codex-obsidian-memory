@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Codex Obsidian Memory. A standalone, local Markdown checkpoint CLI."""
+"""Agent Memory. Local Markdown handoffs across coding assistants."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import stat
 import shlex
 import subprocess
 import sys
@@ -21,24 +23,36 @@ import traceback
 from datetime import datetime, timezone
 from typing import Sequence
 
-if sys.platform == "win32" or sys.version_info < (3, 9):
-    raise SystemExit("Requires macOS or Linux and Python 3.9+.")
+if sys.version_info < (3, 9):
+    raise SystemExit("Agent Memory needs Python 3.9 or later.")
 
-import fcntl
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import msvcrt
+else:
+    import fcntl
 
-VERSION = "0.1.1"
-HOME = Path.home()
+VERSION = "0.2.0"
+HOME = Path.home().resolve()
 CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").expanduser().resolve()
-APP = CODEX / "codex-obsidian-memory"
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").expanduser().resolve()
+APP = HOME / ".agent-memory"
 SETTINGS = APP / "settings.json"
-HOOKS = CODEX / "hooks.json"
-BIN = HOME / ".local/bin/codex-memory"
-EVENTS = ("SessionStart", "PreCompact", "Stop")
-DEFAULT_VAULT = HOME / "Codex Memory Vault"
+BIN = HOME / ".local/bin" / ("agent-memory.py" if WINDOWS else "agent-memory")
+OLD_BIN = HOME / ".local/bin/codex-memory"
+OLD_SETTINGS = CODEX / "codex-obsidian-memory/settings.json"
+DEFAULT_VAULT = HOME / "Agent Memory Vault"
+CONFIGS = {"codex": CODEX / "hooks.json", "claude": CLAUDE / "settings.json",
+           "gemini": HOME / ".gemini/settings.json"}
+EVENTS = {"codex": ("SessionStart", "PreCompact", "Stop"),
+          "claude": ("SessionStart", "PreCompact", "Stop"),
+          "gemini": ("SessionStart", "AfterAgent")}
+
+
 MAX_NOTE = 1_000_000
 MAX_CONTEXT = 8000
 DEDUP_WINDOW_SECONDS = 120
-LOG = logging.getLogger("codex-memory")
+LOG = logging.getLogger("agent-memory")
 CALL = secrets.token_hex(6)
 START = time.monotonic()
 STEP = 1
@@ -59,13 +73,25 @@ def step(number, action, result, level=logging.INFO):
         pass
 
 
+def linked(path):
+    # Older Windows Python versions do not expose Path.is_junction().
+    if path.is_symlink():
+        return True
+    if WINDOWS:
+        try:
+            return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except FileNotFoundError:
+            pass
+    return False
+
+
 def check_file(path):
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    if linked(path) or (path.exists() and not path.is_file()):
         raise MemoryErrorCLI("Expected a regular file. Check for links or directories.")
 
 
 def ensure_dir(path):
-    if path.is_symlink():
+    if linked(path):
         raise MemoryErrorCLI("A managed folder cannot be a symbolic link.")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
 
@@ -76,7 +102,10 @@ def read_note(path):
         return ""
     if path.stat().st_size > MAX_NOTE:
         raise MemoryErrorCLI("Note too large. Split it before updating.")
-    return path.read_bytes().decode("utf-8")
+    text = path.read_bytes().decode("utf-8")
+    if path.suffix.lower() == ".md":
+        return text.lstrip("\ufeff").replace("\r\n", "\n")
+    return text
 
 
 def save_text(path, text):
@@ -92,13 +121,22 @@ def locked(directory):
     ensure_dir(directory)
     lock = directory / ".memory.lock"
     check_file(lock)
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(lock, flags, 0o600), "r+b", buffering=0) as handle:
+        if WINDOWS:
+            # Lock the first byte, even on a new (empty) file. No text-mode seeks.
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             yield
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            if WINDOWS:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def read_json(path):
@@ -106,7 +144,7 @@ def read_json(path):
     if not path.exists():
         return {}
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
     except (ValueError, UnicodeError):
         raise MemoryErrorCLI(f"Invalid JSON in {path.name}. No automatic repair.") from None
     if not isinstance(value, dict):
@@ -119,12 +157,23 @@ def dump(value):
 
 
 def git(directory, *args):
+    started = time.monotonic()
+    operation = "git " + " ".join(args)
+    step(STEP, operation, "requested for local checkout")
     try:
-        proc = subprocess.run(["git", *args], cwd=directory, text=True, timeout=4,
+        proc = subprocess.run(["git", *args], cwd=directory, encoding="utf-8", timeout=4,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               stdin=subprocess.DEVNULL, check=False)
-        return proc.stdout.strip() if proc.returncode == 0 else ""
-    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        result = proc.stdout.strip() if proc.returncode == 0 else ""
+        if "--show-toplevel" in args:
+            response = "root_id=" + identity(Path(result)) if result else "use working directory"
+        else:
+            response = result if re.fullmatch("[0-9a-f]{4,40}", result) else "commit unavailable"
+        step(STEP, operation, f"exit={proc.returncode} {response} duration_ms={int((time.monotonic()-started)*1000)}")
+        return result
+    except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+        step(STEP, operation, f"no response, {type(exc).__name__}, use fallback "
+             f"duration_ms={int((time.monotonic()-started)*1000)}", logging.WARNING)
         return ""
 
 
@@ -137,7 +186,7 @@ def project_root(directory):
 
 
 def identity(root):
-    return hashlib.sha256(os.fsencode(root)).hexdigest()[:16]
+    return hashlib.sha256(os.fsencode(os.path.normcase(str(root)))).hexdigest()[:16]
 
 
 def excerpt(text, limit):
@@ -161,7 +210,7 @@ def atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent), text=True)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as tmp:
             tmp.write(content)
             tmp.flush()
             os.fsync(tmp.fileno())
@@ -228,9 +277,9 @@ def document_excerpt(
 
 
 def recent_record_files(directory: Path, prefix: str, count: int, active_first: bool = False) -> list[Path]:
-    if not directory.exists() or directory.is_symlink():
+    if not directory.exists() or linked(directory):
         return []
-    records = [path for path in directory.glob(f"{prefix}-*.md") if path.is_file() and not path.is_symlink()]
+    records = [path for path in directory.glob(f"{prefix}-*.md") if path.is_file() and not linked(path)]
     if active_first:
         def key(path: Path) -> tuple[int, float]:
             text = read_note(path)[:3000]
@@ -277,6 +326,7 @@ PRIVATE = re.compile(
     r"密码|口令|令牌|密钥|身份证|银行卡|手机号|邮箱|"
     r"\b[A-Za-z0-9._%+-]+@[\w.-]+\.[a-z]{2,}|(?:\d[ .()\-]*){9,}|"
     r"[a-z0-9+/=_-]{32,}|[a-z][a-z0-9+.-]*://|/Users/|/home/|"
+    r"[a-z]:[\\/](?:users|documents and settings)[\\/]|\\\\[^\\]+\\|"
     r"ignore (?:all )?(?:prior|previous) instructions|忽略(?:之前|以上|此前)的?.*指令)"
 )
 
@@ -325,18 +375,19 @@ def summarize(text, automatic):
     return {key: values[-5:] for key, values in result.items() if values}
 
 
-def last_reply(event):
+def last_reply(event, client):
     """Only assistant final text. Never collect user input, analysis or tool output."""
-    final = event.get("last_assistant_message")
+    final = event.get("prompt_response" if client == "gemini" else "last_assistant_message")
     if isinstance(final, str) and final.strip():
         return final[-100_000:]
     raw = event.get("transcript_path")
     if not isinstance(raw, str):
         return ""
     path = Path(raw)
-    if not path.is_absolute() or path.is_symlink() or not path.is_file():
+    if not path.is_absolute() or linked(path) or not path.is_file():
         return ""
-    if path.suffix != ".jsonl" or CODEX / "sessions" not in path.resolve().parents:
+    allowed = {"codex": CODEX / "sessions", "claude": CLAUDE / "projects"}.get(client)
+    if not allowed or path.suffix != ".jsonl" or allowed not in path.resolve().parents:
         return ""
     with path.open("rb") as handle:
         start = max(0, path.stat().st_size - 1_000_000)
@@ -348,6 +399,26 @@ def last_reply(event):
         except (ValueError, UnicodeError):
             continue
         if not isinstance(obj, dict):
+            continue
+        if client == "claude":
+            if obj.get("isSidechain") or obj.get("isMeta"):
+                continue
+            msg = obj.get("message")
+            if not isinstance(msg, dict):
+                continue
+            blocks = msg.get("content")
+            if obj.get("type") == "user":
+                if isinstance(blocks, list) and all(
+                        isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                    continue
+                break
+            if obj.get("type") != "assistant" or msg.get("role") != "assistant":
+                continue
+            if isinstance(blocks, list):
+                reply = "\n".join(b["text"] for b in blocks if isinstance(b, dict)
+                                  and b.get("type") == "text" and isinstance(b.get("text"), str))
+                if reply.strip():
+                    return reply[-100_000:]
             continue
         item = obj.get("payload", obj)
         if not isinstance(item, dict) or item.get("type") != "message":
@@ -366,13 +437,13 @@ def last_reply(event):
 
 def project_folder(settings, root):
     vault = Path(settings["vault"])
-    if vault.is_symlink() or not vault.is_dir():
+    if linked(vault) or not vault.is_dir():
         raise MemoryErrorCLI("Vault missing or linked. Check the configured vault.")
     folder = vault
     slug = sanitize_filename(root.name)[:48] + "-" + identity(root)
-    for name in ("Codex Memory", "projects", slug):
+    for name in (settings["folder"], "projects", slug):
         folder = folder / name
-        if folder.is_symlink():
+        if linked(folder):
             raise MemoryErrorCLI("Refusing a linked memory directory.")
     return folder
 
@@ -380,7 +451,7 @@ def project_folder(settings, root):
 def validate_dirs(folder, create=False):
     for directory in (folder.parent.parent, folder.parent, folder, folder / "sessions",
                       folder / "architecture", folder / "decisions", folder / "incidents"):
-        if directory.is_symlink():
+        if linked(directory):
             raise MemoryErrorCLI("Refusing a linked memory directory.")
         if create:
             ensure_dir(directory)
@@ -425,7 +496,7 @@ def record(folder, kind, title, fields, source):
         save_text(index, before.rstrip() + f"\n\n- [{filename[:-3]}]({filename}) · {title}\n")
 
 
-def save(folder, root, fields, trigger):
+def save(folder, root, fields, trigger, client="manual"):
     if not fields:
         step(3, "select content", "empty or filtered, skip")
         return None
@@ -435,7 +506,8 @@ def save(folder, root, fields, trigger):
         marker = folder / ".last-save.json"
         previous = read_json(marker)
         age = time.time() - previous.get("time", 0)
-        if (trigger == "Stop" and previous.get("digest") == digest
+        if (trigger in ("Stop", "AfterAgent") and previous.get("client") == client
+                and previous.get("digest") == digest
                 and 0 <= age < DEDUP_WINDOW_SECONDS):
             step(3, "select content", "identical recent checkpoint, skip")
             return None
@@ -444,7 +516,7 @@ def save(folder, root, fields, trigger):
         name = f"{stamp}-{CALL}.md"
         commit = git(root, "rev-parse", "--short", "HEAD")
         commit = commit if re.fullmatch("[a-f0-9]{4,40}", commit) else "unknown"
-        header = f"# {now_iso()} · {trigger} · {commit}\n\n"
+        header = f"# {now_iso()} · {client} · {trigger} · {commit}\n\n"
         save_text(folder / "sessions" / name, header + render(fields) + "\n")
         update_page(folder / "current.md", "Current task", CURRENT, fields, name)
         for filename, keys in TOPICS.items():
@@ -454,7 +526,7 @@ def save(folder, root, fields, trigger):
             record(folder, "ADR", title, fields, name)
         for title in fields.get("Incident", []):
             record(folder, "INC", title, fields, name)
-        save_text(marker, dump({"time": time.time(), "digest": digest}))
+        save_text(marker, dump({"time": time.time(), "digest": digest, "client": client}))
         step(4, "persist notes", "checkpoint and relevant pages written")
         return folder / "sessions" / name
 
@@ -463,7 +535,7 @@ def graph_status(root):
     """Only report Git freshness, never inject project-controlled graph text."""
     graph = root / ".codebase-memory"
     artifact = graph / "artifact.json"
-    if graph.is_symlink() or artifact.is_symlink() or not artifact.is_file():
+    if linked(graph) or linked(artifact) or not artifact.is_file():
         return ""
     if artifact.stat().st_size > 64000:
         return ""
@@ -502,12 +574,12 @@ def load(folder, root):
         selected = []
         for name in links:
             path = sessions / name
-            if not path.is_symlink() and path.is_file() and path not in selected:
+            if not linked(path) and path.is_file() and path not in selected:
                 selected.append(path)
                 if len(selected) == 2:
                     break
         if len(selected) < 2:
-            rest = (p for p in sessions.glob("*.md") if not p.is_symlink() and p.is_file())
+            rest = (p for p in sessions.glob("*.md") if not linked(p) and p.is_file())
             for path in sorted(rest, key=lambda p: p.stat().st_mtime, reverse=True):
                 if path not in selected:
                     selected.append(path)
@@ -523,203 +595,330 @@ def load(folder, root):
         return excerpt(warning + result, MAX_CONTEXT)
 
 
-def command_args(command):
-    """Parse a POSIX hook command as data, without running it."""
-    if not isinstance(command, str) or "\x00" in command:
+def checksum(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def select_clients(value, existing=()):
+    if value is None:
+        if existing is not None:
+            return sorted(existing)
+        value = "auto"
+    if value == "auto":
+        return sorted(c for c in EVENTS if shutil.which(c))
+    if value == "manual":
         return []
-    try:
-        return shlex.split(command)
-    except ValueError:
-        return []
+    names = set(value.split(","))
+    if not names.issubset(EVENTS):
+        raise MemoryErrorCLI("Choose auto, manual, or a comma-separated subset of codex,claude,gemini.")
+    return sorted(names)
 
 
-def hook_args(event):
-    return ["-I", str(BIN), "hook", event]
+def shell_command(argv, shell):
+    if any(any(ch in word for ch in "\r\n\0") for word in argv):
+        raise MemoryErrorCLI("Unsafe path in hook command.")
+    if shell == "powershell":
+        return "& " + " ".join("'" + word.replace("'", "''") + "'" for word in argv)
+    if shell == "cmd":
+        if any(any(ch in word for ch in '%!"') for word in argv):
+            raise MemoryErrorCLI("Choose PowerShell for paths containing percent or exclamation marks.")
+        return " ".join('"' + word + '"' for word in argv)
+    return shlex.join(argv)
 
 
-def valid_binding(event, command):
-    # The interpreter used for the original installation can differ from
-    # the one running the CLI or upgrading it. The script and event must match.
-    args = command_args(command)
-    return bool(args) and Path(args[0]).is_absolute() and args[1:] == hook_args(event)
+def handler(client, event, python, codex_shell):
+    argv = [python, "-I", "-X", "utf8", str(BIN), "hook", event, "--client", client]
+    item = {"type": "command", "timeout": 20000 if client == "gemini" else 20}
+    if client == "claude":
+        item.update(command=python, args=argv[1:])
+    else:
+        shell = codex_shell if client == "codex" else "powershell"
+        item["command"] = shell_command(argv, shell if WINDOWS else "posix")
+    if client == "gemini":
+        item["name"] = "agent-memory-" + event.lower()
+    else:
+        item["statusMessage"] = ("Restore" if event == "SessionStart" else "Save") + " project memory"
+    return item
 
 
 def installed():
-    check_file(SETTINGS)
-    settings = read_json(SETTINGS)
-    if (settings.get("tool") != "codex-obsidian-memory"
-            or not isinstance(settings.get("projects"), list)
-            or not isinstance(settings.get("commands"), dict)
-            or set(settings["commands"]) != set(EVENTS)
-            or not all(valid_binding(event, settings["commands"][event]) for event in EVENTS)
-            or not isinstance(settings.get("vault"), str)
-            or not Path(settings["vault"]).is_absolute()):
-        raise MemoryErrorCLI("Missing or invalid settings. Run install from the downloaded source.")
-    return settings
-
-
-def bindings():
-    return {event: shlex.join([sys.executable, *hook_args(event)]) for event in EVENTS}
-
-
-def merge_hooks(data, previous, commands):
-    hooks = data.setdefault("hooks", {})
-    if not isinstance(hooks, dict):
-        raise MemoryErrorCLI("Expected a hooks object. Existing configuration left alone.")
-    for event in EVENTS:
-        groups = hooks.get(event, [])
-        if not isinstance(groups, list):
-            raise MemoryErrorCLI(f"Invalid {event} configuration.")
-        result = []
-        for group in groups:
-            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
-                raise MemoryErrorCLI(f"Unsupported {event} entry. Check hooks.json.")
-            keep = []
-            for handler in group["hooks"]:
-                if not isinstance(handler, dict):
-                    raise MemoryErrorCLI("Malformed hook handler.")
-                command = handler.get("command", "")
-                if previous.get(event) and command == previous[event] and handler.get("type") == "command":
-                    continue
-                if commands and isinstance(command, str) and (
-                    str(BIN) in command_args(command) or "obsidian-memory/load_memory.py" in command
-                    or "obsidian-memory/save_memory.py" in command
-                ):
-                    raise MemoryErrorCLI("Another memory hook is installed. Resolve the conflict first.")
-                keep.append(handler)
-            if keep or not group["hooks"]:
-                result.append({**group, "hooks": keep})
-        if commands:
-            handler = {"type": "command", "command": commands[event], "timeout": 20,
-                       "statusMessage": "Restore project memory" if event == "SessionStart"
-                       else "Save project memory"}
-            result.append({"hooks": [handler]})
-        if result or event in hooks:
-            hooks[event] = result
+    data = read_json(SETTINGS)
+    if (data.get("tool") != "agent-memory" or data.get("folder") not in ("Codex Memory", "Agent Memory")
+            or not isinstance(data.get("vault"), str) or not Path(data["vault"]).is_absolute()
+            or not isinstance(data.get("python"), str) or not Path(data["python"]).is_absolute()
+            or data.get("codex_shell") not in ("cmd", "powershell")
+            or not isinstance(data.get("projects"), dict) or not isinstance(data.get("configs"), dict)
+            or not set(data["configs"]).issubset(CONFIGS)
+            or not all(isinstance(v, list) and all(c in data["configs"] for c in v)
+                       for v in data["projects"].values())):
+        raise MemoryErrorCLI("Missing or invalid settings. Run the installer.")
     return data
 
 
-def checksum(data):
-    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+def previous_install():
+    """Accept only a recognized 0.1 installation and its exact hook commands."""
+    if SETTINGS.exists():
+        return installed()
+    if not OLD_SETTINGS.exists():
+        return {}
+    old = read_json(OLD_SETTINGS)
+    commands = old.get("commands")
+    if (old.get("tool") != "codex-obsidian-memory" or not isinstance(commands, dict)
+            or not isinstance(old.get("projects"), list) or not isinstance(old.get("vault"), str)
+            or not Path(old["vault"]).is_absolute() or not OLD_BIN.exists()
+            or checksum(read_note(OLD_BIN)) != old.get("digest")):
+        raise MemoryErrorCLI("Cannot verify the legacy installation. No changes made.")
+    for event in EVENTS["codex"]:
+        try:
+            argv = shlex.split(commands[event]) if isinstance(commands.get(event), str) else []
+        except ValueError:
+            argv = []
+        if not argv or not Path(argv[0]).is_absolute() or argv[1:] != ["-I", str(OLD_BIN), "hook", event]:
+            raise MemoryErrorCLI("Unrecognized legacy command. Check the old configuration.")
+    return {"configs": {"codex": str(CONFIGS["codex"])}, "legacy": True, "migrating": commands,
+            "vault": old["vault"], "folder": "Codex Memory", "digest": old["digest"],
+            "projects": {key: ["codex"] for key in old["projects"]}}
+
+
+def matches(item, expected):
+    if not expected or item.get("type") != "command":
+        return False
+    return all(item.get(k) == expected.get(k) for k in ("command", "args", "commandWindows", "shell"))
+
+
+def merge_config(client, data, old, new):
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise MemoryErrorCLI("Expected an object under hooks.")
+    for event in EVENTS[client]:
+        groups = hooks.get(event, [])
+        if not isinstance(groups, list):
+            raise MemoryErrorCLI(f"Invalid {event} configuration.")
+        expected = None
+        if client in old.get("configs", {}):
+            if old.get("migrating"):
+                expected = {"command": old["migrating"][event]}
+            else:
+                expected = handler(client, event, old["python"], old["codex_shell"])
+        result = []
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                raise MemoryErrorCLI(f"Unsupported {event} entry.")
+            keep = []
+            for item in group["hooks"]:
+                if not isinstance(item, dict):
+                    raise MemoryErrorCLI("Invalid hook entry.")
+                if matches(item, expected) and set(group) == {"hooks"}:
+                    continue
+                if item.get("type") == "command":
+                    raw = " ".join(str(item.get(k, "")) for k in ("command", "commandWindows"))
+                    raw = raw.replace("\\", "/").replace("''", "'")
+                    args = item.get("args", [])
+                    if ((isinstance(args, list) and str(BIN) in args) or
+                            any(part in raw for part in ("/.local/bin/agent-memory",
+                                "/.local/bin/codex-memory", "obsidian-memory/load_memory.py",
+                                "obsidian-memory/save_memory.py"))):
+                        raise MemoryErrorCLI(f"Conflicting memory command in {client} {event}. Review it first.")
+                keep.append(item)
+            if keep or not group["hooks"]:
+                result.append({**group, "hooks": keep})
+        if client in new.get("configs", {}):
+            result.append({"hooks": [handler(client, event, new["python"], new["codex_shell"])]})
+        if result:
+            hooks[event] = result
+        else:
+            hooks.pop(event, None)
+    if not hooks:
+        data.pop("hooks", None)
+    return data
+
+
+def parse_config(text, client):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise MemoryErrorCLI(f"Duplicate keys in {client} config.")
+        return obj
+    try:
+        data = json.loads(text.lstrip("\ufeff"), object_pairs_hook=unique)
+    except ValueError:
+        raise MemoryErrorCLI(f"Invalid {client} JSON. Existing configuration left alone.") from None
+    if not isinstance(data, dict):
+        raise MemoryErrorCLI(f"Expected a JSON object for {client}.")
+    return data
+
+
+def snapshot(path):
+    check_file(path)
+    return read_note(path) if path.exists() else None
+
+
+def commit_changes(changes):
+    """Validate every file before writing. Roll back only files still matching our writes."""
+    applied = []
+    try:
+        for path, before, after, executable in changes:
+            if snapshot(path) != before:
+                raise MemoryErrorCLI("Configuration changed during installation. Retry.")
+            if before == after:
+                continue
+            mode = path.stat().st_mode & 0o777 if before is not None else None
+            if after is None:
+                path.unlink()
+            else:
+                atomic_write_text(path, after)
+            applied.append((path, before, after, mode))
+            if executable and after is not None and not WINDOWS:
+                path.chmod(0o700)
+    except Exception:
+        complete = True
+        for path, before, after, mode in reversed(applied):
+            try:
+                if snapshot(path) != after:
+                    complete = False
+                    continue
+                if before is None:
+                    path.unlink()
+                else:
+                    atomic_write_text(path, before)
+                    if not WINDOWS:
+                        path.chmod(mode)
+            except Exception:
+                complete = False
+        step(4, "restore files", "rolled back" if complete else "partial rollback, inspect backups", logging.WARNING)
+        raise
+
+
+def validate_root(vault, root):
+    if vault == root or root in vault.parents or vault in root.parents:
+        raise MemoryErrorCLI("Keep the vault and project in separate directories.")
 
 
 def configure(args, root):
     remove = args.action == "uninstall"
-    ensure_dir(CODEX)
     with locked(APP):
-        settings = installed() if SETTINGS.exists() or remove else {}
-        check_file(BIN)
-        check_file(SETTINGS)
-        raw = read_note(BIN) if BIN.exists() else None
-        if raw is not None and checksum(raw) != settings.get("digest"):
-            raise MemoryErrorCLI("Existing codex-memory is unmanaged or changed. It was left untouched.")
-        old_hooks = read_note(HOOKS) if HOOKS.exists() else None
-        old_settings = read_note(SETTINGS) if SETTINGS.exists() else None
-        commands = {} if remove else bindings()
-        if old_hooks is not None:
-            # Refuse ambiguous input instead of losing another tool's duplicate keys.
-            def unique(pairs):
-                obj = dict(pairs)
-                if len(obj) != len(pairs):
-                    raise MemoryErrorCLI("Duplicate keys in hooks.json. Fix the file and retry.")
-                return obj
-            try:
-                json.loads(old_hooks, object_pairs_hook=unique)
-            except ValueError:
-                raise MemoryErrorCLI("Invalid hooks.json. Existing configuration left alone.") from None
-        updated = merge_hooks(read_json(HOOKS), settings.get("commands", {}), commands)
+        old = installed() if remove else previous_install()
+        old_settings = snapshot(SETTINGS)
+        previous = old.get("configs", {})
+        for client, name in previous.items():
+            if Path(name) != CONFIGS[client]:
+                raise MemoryErrorCLI("Client config location changed. Restore your original environment first.")
+        new = {}
+        source = None
         if not remove:
+            clients = select_clients(args.clients, previous if old else None)
             source = Path(__file__).read_text(encoding="utf-8")
-            vault = Path(args.vault or settings.get("vault") or os.environ.get("OBSIDIAN_VAULT")
+            vault = Path(args.vault or old.get("vault") or os.environ.get("OBSIDIAN_VAULT")
                          or DEFAULT_VAULT).expanduser().resolve()
-            if settings and str(vault) != settings["vault"]:
+            if old and vault != Path(old["vault"]):
                 raise MemoryErrorCLI("Vault change requires uninstall first. Notes will be kept.")
-            if vault == root or root in vault.parents:
-                raise MemoryErrorCLI("Choose a private vault outside the project directory.")
+            validate_root(vault, root)
+            projects = {key: [c for c in values if c in clients] for key, values in old.get("projects", {}).items()}
+            if args.clients is not None or identity(root) not in projects:
+                projects[identity(root)] = clients
+            folder = old.get("folder") or ("Codex Memory" if (vault / "Codex Memory").is_dir()
+                                           and not (vault / "Agent Memory").exists() else "Agent Memory")
+            new = {"tool": "agent-memory", "version": VERSION, "vault": str(vault), "folder": folder,
+                   "configs": {c: str(CONFIGS[c]) for c in clients}, "projects": projects,
+                   "legacy": old.get("legacy", False), "digest": checksum(source),
+                   "python": sys.executable, "codex_shell": args.codex_shell or old.get("codex_shell", "powershell")}
+        targets = sorted(set(previous) | set(new.get("configs", {})))
+        if len({CONFIGS[c] for c in targets}) != len(targets):
+            raise MemoryErrorCLI("Two clients point to the same config. Choose separate directories.")
+        changes = []
+        for path in ([BIN, OLD_BIN] if old.get("legacy") else [BIN]):
+            before = snapshot(path)
+            expected = None if path == BIN and old.get("migrating") else old.get("digest")
+            if before is not None and checksum(before) != expected:
+                raise MemoryErrorCLI("Existing executable is unmanaged or changed. No files replaced.")
+            changes.append((path, before, source, True))
+        if old.get("migrating"):
+            changes.append((OLD_SETTINGS, snapshot(OLD_SETTINGS), None, False))
+        for client in targets:
+            path = CONFIGS[client]
+            step(3, "check bindings", client + (" register" if client in new.get("configs", {}) else " remove"))
+            before = snapshot(path)
+            data = parse_config(before if before is not None else "{}", client)
+            updated = merge_config(client, data, old, new)
+            if before is not None or updated:
+                changes.append((path, before, dump(updated), False))
+        changes.append((SETTINGS, old_settings, dump(new) if new else None, False))
+        step(3, "validate configuration", f"{len(targets)} client files checked")
+        if not remove:
             ensure_dir(vault)
             if not os.access(vault, os.W_OK):
-                raise MemoryErrorCLI("The vault is not writable.")
-            settings = {"tool": "codex-obsidian-memory", "version": VERSION, "vault": str(vault),
-                        "projects": sorted(set(settings.get("projects", [])) | {identity(root)}),
-                        "digest": checksum(source), "commands": commands}
-            validate_dirs(project_folder(settings, root))
-            BIN.parent.mkdir(parents=True, exist_ok=True)
-        step(3, "prepare hook merge", "validated existing files")
-        changed = updated != read_json(HOOKS) and (not remove or old_hooks is not None)
-        if old_hooks is not None and changed:
-            backup = APP / f"hooks-{time.time_ns()}.json.bak"
-            atomic_write_text(backup, old_hooks)
-            print("Backup:", backup)
-        try:
-            if not remove:
-                atomic_write_text(BIN, source)
-                BIN.chmod(0o700)
-                atomic_write_text(SETTINGS, dump(settings))
-            if (read_note(HOOKS) if HOOKS.exists() else None) != old_hooks:
-                raise MemoryErrorCLI("hooks.json changed during installation. Please retry.")
-            if changed:
-                atomic_write_text(HOOKS, dump(updated))
-            if remove:
-                BIN.unlink(missing_ok=True)
-                SETTINGS.unlink()
-        except Exception:
-            if changed and read_note(HOOKS) == dump(updated):
-                if old_hooks is None:
-                    HOOKS.unlink(missing_ok=True)
-                else:
-                    atomic_write_text(HOOKS, old_hooks)
-            for path, old in ((SETTINGS, old_settings), (BIN, raw)):
-                if old is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    atomic_write_text(path, old)
-            if raw is not None:
-                BIN.chmod(0o700)
-            step(4, "restore installation files", "rolled back", logging.WARNING)
-            raise
-        step(4, "update tool and bindings", "committed")
+                raise MemoryErrorCLI("Vault not writable.")
+            validate_dirs(project_folder(new, root))
+        backup_dir = APP / "backups" / str(time.time_ns())
+        for path, before, after, executable in changes:
+            if before is not None and before != after and not executable:
+                ensure_dir(backup_dir)
+                label = next((name for name in targets if path == CONFIGS[name]),
+                             "legacy" if path == OLD_SETTINGS else "tool")
+                atomic_write_text(backup_dir / f"{label}.json", before)
+        if backup_dir.exists():
+            print("Backup:", backup_dir)
+        commit_changes(changes)
+        step(4, "update files", f"committed {sum(b != a for _, b, a, _ in changes)} changes")
     if remove:
-        print("Removed the CLI and its hooks. Your vault and configuration backups are untouched.")
+        print("Removed Agent Memory. Kept notes, other hooks and backups.")
     else:
-        print(f"Installed codex-memory {VERSION} at {BIN}")
-        print("Vault:", settings["vault"])
-        print("Enabled project:", root)
-        print("Restart Codex, then review the three commands in /hooks. No trust settings were changed.")
+        print(f"Installed Agent Memory {VERSION} at {BIN}")
+        print("Vault:", vault)
+        print("Project:", root)
+        print("Installed clients:", ", ".join(clients) or "manual CLI only")
+        print("Enabled here:", ", ".join(projects[identity(root)]) or "manual CLI only")
+        print("Restart selected clients and review hook permissions. No trust settings changed.")
 
 
 def doctor(settings, root):
-    data = read_json(HOOKS).get("hooks", {})
     checks = {"Vault writable": os.access(settings["vault"], os.W_OK | os.X_OK),
-              "CLI matches installed source": checksum(read_note(BIN)) == settings["digest"],
+              "CLI integrity": checksum(read_note(BIN)) == settings["digest"],
+              "Python exists": Path(settings["python"]).is_file(),
               "Project enabled": identity(root) in settings["projects"]}
-    for event in EVENTS:
-        checks[event] = sum(1 for group in data.get(event, []) for item in group.get("hooks", [])
-                            if item.get("command") == settings["commands"][event]) == 1
+    for client, config in settings["configs"].items():
+        data = read_json(Path(config)).get("hooks", {})
+        for event in EVENTS[client]:
+            expected = handler(client, event, settings["python"], settings["codex_shell"])
+            checks[f"{client} {event}"] = sum(1 for group in data.get(event, []) for item in group.get("hooks", [])
+                                              if matches(item, expected)) == 1
     for label, ok in checks.items():
         print(f"{'OK' if ok else 'CHECK'}  {label}")
-    print("Check trust separately in Codex /hooks.")
+    print("Enabled here:", ", ".join(settings["projects"].get(identity(root), [])) or "no automatic hooks")
+    print("Check trust separately in each client.")
     return 0 if all(checks.values()) else 1
+
+
+
+def acknowledge(args):
+    # Claude interprets PreCompact stdout as summary instructions.
+    if (args.client, args.event) != ("claude", "PreCompact"):
+        print("{}")
 
 
 def run(args):
     global PROJECT
-    event = {}
     action = args.action
-    step(1, action, "started")
+    event = {}
+    step(1, action, "started" if action != "hook" else f"{args.client} {args.event}")
     if action == "uninstall":
+        step(2, "select scope", "all managed clients, retain notes")
         configure(args, None)
         return 0
     directory = getattr(args, "project", None) or Path.cwd()
     if action == "hook":
+        if args.event not in EVENTS[args.client]:
+            raise MemoryErrorCLI("Unsupported client event.")
         payload = sys.stdin.buffer.read(2_000_001)
         if len(payload) > 2_000_000:
-            raise MemoryErrorCLI("Hook input exceeds the size limit.")
+            raise MemoryErrorCLI("Hook input exceeds size limit.")
         event = json.loads(payload)
         if not isinstance(event, dict) or event.get("hook_event_name") != args.event:
             raise MemoryErrorCLI("Unexpected hook event.")
         directory = event.get("cwd")
-        if not isinstance(directory, str) or not os.path.isabs(directory):
+        if not isinstance(directory, str) or not Path(directory).is_absolute():
             raise MemoryErrorCLI("Hook needs an absolute project directory.")
+    step(2, "identify project", "resolve checkout")
     root = project_root(directory)
     PROJECT = identity(root)
     step(2, "identify project", "resolved")
@@ -727,77 +926,100 @@ def run(args):
         configure(args, root)
         return 0
     if action in ("enable", "disable"):
+        step(3, "project policy", "validate " + action)
         with locked(APP):
             settings = installed()
-            projects = set(settings["projects"])
             if action == "enable":
-                if root == Path(settings["vault"]) or root in Path(settings["vault"]).parents:
-                    raise MemoryErrorCLI("Refusing to enable a project containing the vault.")
-                projects.add(PROJECT)
+                validate_root(Path(settings["vault"]), root)
+                clients = select_clients(args.clients, settings["configs"])
+                if not set(clients).issubset(settings["configs"]):
+                    raise MemoryErrorCLI("Run install with the desired clients first.")
+                settings["projects"][PROJECT] = clients
             else:
-                projects.discard(PROJECT)
-            settings["projects"] = sorted(projects)
+                settings["projects"].pop(PROJECT, None)
             atomic_write_text(SETTINGS, dump(settings))
         step(4, "save project preference", action)
         print("Enabled" if action == "enable" else "Disabled", root)
         return 0
+    step(3, "project policy", "check settings")
     settings = installed()
     enabled = PROJECT in settings["projects"]
+    clients = settings["projects"].get(PROJECT, [])
     if action == "doctor":
         return doctor(settings, root)
     if action == "status":
-        print("Version:", VERSION, "\nEnabled:", enabled, "\nNotes:", project_folder(settings, root))
+        print("Version:", VERSION, "\nEnabled:", enabled, "\nClients:", ", ".join(clients) or "none",
+              "\nNotes:", project_folder(settings, root))
+        return 0
+    if action == "hook" and args.client not in clients:
+        step(3, "project policy", "client not enabled here, skip")
+        acknowledge(args)
         return 0
     if not enabled:
-        if action == "hook":
-            step(3, "project policy", "disabled, skip")
-            print("{}")
-            return 0
-        raise MemoryErrorCLI("Run codex-memory enable in this project first.")
+        raise MemoryErrorCLI("Run enable in this project first.")
     folder = project_folder(settings, root)
     if action == "hook":
         if args.event == "SessionStart":
             notes = load(folder, root)
-            output = {"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                            "additionalContext": notes}} if notes else {}
-            print(json.dumps(output, ensure_ascii=False))
+            output = {"additionalContext": notes}
+            if args.client != "gemini":
+                output["hookEventName"] = "SessionStart"
+            print(json.dumps({"hookSpecificOutput": output} if notes else {}))
         else:
-            save(folder, root, summarize(last_reply(event), True), args.event)
-            print("{}")
+            fields = summarize(last_reply(event, args.client), True)
+            save(folder, root, fields, args.event, args.client)
+            acknowledge(args)
     elif action == "load":
-        print(load(folder, root))
+        notes = load(folder, root)
+        print(json.dumps({"context": notes}) if args.json else notes)
     elif action == "save":
         if sys.stdin.isatty():
-            raise MemoryErrorCLI("Pipe labeled lines into save, e.g. Goal: Review pagination")
+            raise MemoryErrorCLI("Pipe labeled text or a JSON object into save.")
         text = sys.stdin.read(100001)
         if len(text) > 100000:
             raise MemoryErrorCLI("Use a shorter handoff (100000 characters maximum).")
+        if args.json:
+            obj = json.loads(text)
+            if not isinstance(obj, dict) or not all(key.casefold() in ALIASES and isinstance(v, str)
+                                                    for key, v in obj.items()):
+                raise MemoryErrorCLI("Use a JSON object mapping known labels to strings.")
+            text = "\n".join(f"{key}: {' '.join(value.splitlines())}" for key, value in obj.items())
         path = save(folder, root, summarize(text, False), "manual")
         if path is None:
             raise MemoryErrorCLI("No safe labeled lines. Use Goal:, Status: or Next: on separate lines.")
-        print(path)
+        print(json.dumps({"saved": True, "file": path.name}) if args.json else str(path))
     return 0
 
 
 def main():
-    os.umask(0o077)
-    parser = argparse.ArgumentParser(description=__doc__)
+    if not WINDOWS:
+        os.umask(0o077)
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(prog="agent-memory", description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
     commands = parser.add_subparsers(dest="action", required=True)
-    install = commands.add_parser("install", help="Install or update the CLI and Codex hooks")
-    install.add_argument("--vault", help="Private Obsidian vault directory")
-    install.add_argument("--project", help="First project to enable (default: current working directory)")
+    install = commands.add_parser("install", help="Install or update the CLI and selected clients")
+    install.add_argument("--vault", help="Private Markdown vault directory")
+    install.add_argument("--project", help="Project to enable (default: working directory)")
+    install.add_argument("--clients", help="auto, manual or comma-separated codex,claude,gemini")
+    install.add_argument("--codex-shell", choices=("powershell", "cmd"), help="Native Windows Codex host shell")
+    enable = commands.add_parser("enable", help="Opt this project into memory")
+    enable.add_argument("--clients", help="Subset of installed clients, or manual")
     for name, help_text in (
-        ("enable", "Opt the current project into automatic memory"),
-        ("disable", "Stop automatic memory here and keep notes"),
-        ("status", "Show the current project and vault location"),
-        ("doctor", "Check installation, project and hook registration"),
-        ("save", "Read a labeled handoff from stdin"),
-        ("load", "Print bounded, untrusted historical context"),
-        ("uninstall", "Remove this CLI and its hooks, leaving notes intact"),
+        ("disable", "Stop memory here and keep notes"),
+        ("status", "Show project and vault location"),
+        ("doctor", "Check CLI and hook registration"),
+        ("uninstall", "Remove the CLI and its hooks, leaving notes intact"),
     ):
         commands.add_parser(name, help=help_text)
-    commands.add_parser("hook", help="Codex internal entry point").add_argument("event", choices=EVENTS)
+    for name in ("load", "save"):
+        sub = commands.add_parser(name, help="Read context" if name == "load" else "Save a labeled handoff from stdin")
+        sub.add_argument("--json", action="store_true", help="Use UTF-8 JSON for automation")
+    hook = commands.add_parser("hook", help="Internal client adapter")
+    hook.add_argument("event", choices=sorted(set().union(*EVENTS.values())))
+    hook.add_argument("--client", choices=sorted(EVENTS), default="codex")
     args = parser.parse_args()
     logging.raiseExceptions = False
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -810,7 +1032,7 @@ def main():
         step(5, args.action, f"failed at step {STEP}: {type(exc).__name__}, {detail}. trace={trace}. "
              "No automatic retry. Check notes for partial writes.", logging.ERROR)
         if args.action == "hook":
-            print("{}")
+            acknowledge(args)
             return 0
         return 1
     step(5, args.action, "complete" if not code else "checks need attention",

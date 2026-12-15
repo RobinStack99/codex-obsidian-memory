@@ -1,55 +1,77 @@
-# Codex + Obsidian 长期记忆系统：用一页笔记接着昨天的工作
+# Agent Memory · 让 Codex、Claude Code 和 Gemini CLI 共用项目记忆
 
-[English](./README.md) · **简体中文**
+[English](./README.md) · **简体中文** · [v0.2.0 预览版](https://github.com/RobinStack99/codex-obsidian-memory/releases/tag/v0.2.0) · [源码](./codex_memory.py) · [中文交接模板](./current.zh-CN.md)
 
-Codex 每轮回复结束时，把简短的交接笔记保存为本地 Markdown。下次打开项目时，自动恢复相关记录。你可以用 Obsidian 或任意文本编辑器查看和修改笔记。
+今天用 Codex 查到 CSV 导出在第二页漏了一行。明天用 Claude Code 打开同一个项目，它就能看到已排查的范围和下一条要查的 SQL。几个客户端共用一份本地 Markdown 笔记，你可以随时用 Obsidian 或文本编辑器修正结论。
 
-[下载 v0.1.1](https://github.com/RobinStack99/codex-obsidian-memory/releases/tag/v0.1.1) · [查看源码](./codex_memory.py) · [直接阅读实战文章](#一页交接笔记)
+| 客户端 | 恢复记忆 | 保存记忆 |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/hooks/) | SessionStart | PreCompact、Stop |
+| [Claude Code](https://code.claude.com/docs/en/hooks) | SessionStart | PreCompact、Stop |
+| [Gemini CLI](https://geminicli.com/docs/hooks/reference/) | SessionStart | AfterAgent |
+| 其他工具和脚本 | `load` 或 `load --json` | `save` 或 `save --json` |
 
-## 一条命令安装
+## 一条命令安装或升级
 
-适用于 **macOS 和 Linux**，需要 Bash 或 Zsh、Python 3.9+、curl 和 shasum，建议安装 Git。请在**要启用记忆的项目目录**里运行，使用长期保留的 Python 环境。命令会先校验指定版本的下载文件，再执行安装。无需管理员权限、API 密钥或第三方 Python 包。
+在**要启用记忆的项目目录**运行。需要长期可用的 Python 3.9+。安装命令会校验下载文件的 SHA-256，无需管理员权限、第三方 Python 包、Obsidian 插件或 API 密钥。请使用已开启 Hook 的近期客户端。Claude Code 需要支持 `args` 参数的命令 Hook。
 
-**从 v0.1.0 升级** · 如果用户主目录含英文单引号，旧版可能提示 `Missing or invalid settings`。在原来启用记忆的项目中直接运行下方命令，无需先卸载旧版。新版会沿用现有笔记库和项目列表，之前未写入的记录无法自动补回。
+首次安装自动查找 PATH 里的 `codex`、`claude` 和 `gemini`。**检测到的客户端在获准执行 Hook 后均可读取当前项目的笔记。** 如果没找到客户端，只安装命令行工具。想指定客户端，可在下面命令中 Python 的 `install` 后紧接着加 `--clients codex,claude` 或 `--clients manual`，放在外层括号或分号之前。Windows 可原生使用，无需 WSL。如果没有 Python 启动器，将 `py -3` 换成 `python`。macOS 和 Linux 需要 curl。
 
-```sh
-(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.1.1/codex_memory.py -o "$f" && echo "be09e5f96fa95bf7b8355d625b87c3860581423aed0f1a3410cd427dcf65aac0  $f" | shasum -a 256 -c - && python3 -I "$f" install)
+### Windows 10 / 11 · PowerShell
+
+```powershell
+& { $ErrorActionPreference='Stop'; $f=[IO.Path]::GetTempFileName(); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.0/codex_memory.py' -OutFile $f; if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '17ff461395940506faab9958ddcb3dcf039089a94b095ce734adfc1ef46acea3') { throw 'SHA256 mismatch' }; py -3 -I $f install; if ($LASTEXITCODE -ne 0) { throw 'Install failed' } } finally { Remove-Item -LiteralPath $f -Force } }
 ```
 
-1. 重启 Codex，在命令行客户端输入 `/hooks`，查看三条新命令，确认后再信任。安装程序不会自动授权。详见 [Codex 官方 Hook 文档](https://developers.openai.com/codex/hooks/)。
-2. 在 Obsidian 中将 `~/Codex Memory Vault` 作为仓库打开。首次安装时如果设置了 `OBSIDIAN_VAULT`，则打开该目录。
-3. 在同一项目里试着交接一次。首次有效保存后，笔记会出现在 `Codex Memory/projects/<项目名>-<哈希>/` 下。
+### macOS / Linux · Bash / Zsh
 
 ```sh
-~/.local/bin/codex-memory doctor
-printf '%s\n' '目标：查清 CSV 漏行原因' '状态：第二页为空' '下一步：核对游标字段' | ~/.local/bin/codex-memory save
-~/.local/bin/codex-memory load
+(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.0/codex_memory.py -o "$f" && python3 -I -c 'import hashlib,sys; sys.exit(0 if hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()=="17ff461395940506faab9958ddcb3dcf039089a94b095ce734adfc1ef46acea3" else "SHA256 mismatch")' "$f" && python3 -I "$f" install)
 ```
 
-<details>
-<summary>指定笔记库、离线安装、升级与卸载</summary>
+安装后重启所选客户端，分别检查 Hook 权限。Codex 中可用 `/hooks` 检查。安装器不会自动授予信任。在 Obsidian 中打开 `~/Agent Memory Vault`，也可在首次安装前设置 `OBSIDIAN_VAULT`。首次有效保存后会生成 `Agent Memory/projects/<项目名>-<哈希>/current.md`。
 
-下载并审阅 [codex_memory.py](./codex_memory.py)，进入项目目录，按实际情况替换源码和笔记库路径。没有 curl 或 shasum 时也可以用这个方法。
+## 试一次交接
+
+在同一个项目里保存并读回笔记，然后用另一个已启用的客户端开启新会话。
+
+```powershell
+function amem { py -3 -I "$HOME\.local\bin\agent-memory.py" @args }
+amem doctor
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+'{"目标":"查找漏行","状态":"第二页为空","下一步":"核对游标字段"}' | py -3 -I "$HOME\.local\bin\agent-memory.py" save --json
+amem load
+```
 
 ```sh
-python3 -I ~/Downloads/codex_memory.py install --vault "$HOME/Notes" --project "$PWD"
+amem() { python3 -I "$HOME/.local/bin/agent-memory" "$@"; }
+amem doctor
+printf '%s\n' '目标：查找漏行' '状态：第二页为空' '下一步：核对游标字段' | amem save
+amem load
 ```
 
-| 在 `~/.local/bin/codex-memory` 后追加 | 用途 |
+`amem` 是上面定义的临时快捷命令，只在当前终端有效。其他 AI 工具可向 `save --json` 的标准输入传入 UTF-8 JSON 对象，值使用字符串。`load --json` 从标准输出返回 `{"context":"..."}`，诊断日志写入标准错误流。其他编辑器需要自行调用这两个命令。
+
+## 管理客户端和项目
+
+| 命令 | 作用 |
 | --- | --- |
-| `status` | 查看当前项目是否启用，以及笔记保存路径。 |
-| `doctor` | 检查文件完整性、Hook 注册和笔记库权限。信任状态需在 Codex 内另行确认。 |
-| `enable` / `disable` | 为当前项目启用或停用记忆，保留原笔记。 |
-| `save` / `load` | 通过管道写入带标签的交接内容，或输出恢复摘要。 |
-| `uninstall` | 移除本工具的命令、配置和 Hook，保留笔记库和配置备份。 |
+| `amem install --clients codex,claude,gemini` | 指定完整的客户端清单，当前项目启用三者。省略的客户端会全局解除绑定。其他项目只保留原有授权范围内的客户端。 |
+| `amem install --clients manual` | 全局移除自动 Hook，仅保留命令行工具。 |
+| `amem enable --clients claude,gemini` | 仅允许这两个已安装的客户端在当前项目自动读写。单独运行 `enable` 会启用所有已安装的客户端。 |
+| `amem disable` | 当前项目停用记忆，保留笔记。 |
+| `amem status` / `amem doctor` | 查看目录和授权范围，或检查安装和注册状态。信任状态请在各客户端内检查。 |
+| `amem uninstall` | 移除本工具的 Hook、工具设置和安装脚本，保留笔记、其他 Hook 与配置备份。 |
 
-升级时在已启用的项目中运行目标版本的安装命令。安装器将命令合并到 `$CODEX_HOME/hooks.json`，默认位置是 `~/.codex/hooks.json`。配置和带时间戳的备份位于 `$CODEX_HOME/codex-obsidian-memory/`。遇到旧版私人记忆 Hook 或同名程序冲突时，安装器会停止。请备份后手动处理冲突。本版不会迁移旧笔记。
+**从 0.1.x 升级**　直接执行上方安装命令即可。保留原笔记库、`Codex Memory` 目录、已启用项目以及 `codex-memory` 兼容命令。默认沿用既有客户端选择。要让当前项目也能使用 Claude Code，运行 `amem install --clients codex,claude`。其他项目需要共享时，再到对应目录运行 `amem enable`。
 
-</details>
+**离线安装或自定义目录**　下载 [codex_memory.py](./codex_memory.py)，替换路径后运行 `python3 -I /path/to/codex_memory.py install --project /path/to/project --vault /path/to/notes --clients claude`。Windows 使用 `py -3`。Windows 上的 Codex 默认按 PowerShell 生成命令，使用 cmd.exe 的环境请加 `--codex-shell cmd`。
+
+工具配置保存在 `~/.agent-memory/settings.json`。所选客户端分别使用 `$CODEX_HOME/hooks.json`（默认 `~/.codex/hooks.json`）、`$CLAUDE_CONFIG_DIR/settings.json`（默认 `~/.claude/settings.json`）、`~/.gemini/settings.json`。请保持自定义配置路径一致。安装器要求标准 JSON，发现冲突会停止。修改前会把已有 JSON 文件备份到 `~/.agent-memory/backups/`。备份可能包含敏感配置，请妥善保管。
 
 ## 哪些内容会保存
 
-只有明确启用的项目会参与。`Stop` 优先提取助手最终回复中带标签的行。找不到标签时，最多取两行符合条件的正文作为状态。`PreCompact` 可以读取本地 Codex 会话文件末尾的助手回复。找不到有效内容时跳过。会话文件格式可能变化，重要结论可以用 `save` 手动补记。
+自动保存优先提取助手回复中带标签的行。找不到标签时，最多取两行符合条件的正文作为状态。Codex 和 Claude Code 还可以从本地会话文件末尾提取助手文本。找不到有效内容时跳过，重要结论可以用 `save` 手动补记。
 
 | 标签示例 | 保存位置 |
 | --- | --- |
@@ -61,9 +83,9 @@ python3 -I ~/Downloads/codex_memory.py install --vault "$HOME/Notes" --project "
 支持中英文标签，生成的笔记标题使用英文。只把已经采纳的方案标成“架构决策”。每份摘要只写一个“线上问题”，便于关联“影响范围”“线上根因”“线上解决”和“线上验证”。
 
 > [!WARNING]
-> 脚本本身不发起网络请求，恢复的文字可能会通过 Codex 进入模型服务商的上下文。自动脱敏有局限。请使用项目目录之外的私人笔记库，处理敏感任务前停用记忆。项目标识依赖本地路径，移动目录后需重新启用。同一工作区的不同分支共用笔记。
+> 工具本身不发起网络请求。**每个已启用的客户端都可能把恢复的笔记发送给各自的模型服务商**。自动过滤有局限。请将私人笔记库放在项目目录之外，处理敏感任务前停用记忆。项目按本地路径识别，同一工作区的不同分支共用笔记。移动项目后需重新启用。跨客户端共享限同一本地项目，不提供跨设备同步。
 
-**版本说明** · v0.1.1 是预览版，附带的[隔离测试](./test_codex_memory.py)尚未在本次发布中执行。
+[隔离测试源码](./test_codex_memory.py) · 下文保留最初以 Codex 为例的实践文章。
 
 ---
 
@@ -147,7 +169,7 @@ LIMIT 2
 我的 Obsidian 库里，每个项目的目录大致长这样。
 
 ```text
-Codex Memory/projects/example-export-<hash>/
+Agent Memory/projects/example-export-<hash>/
 ├── current.md          当前目标、证据、阻塞和下一步
 ├── project.md          项目范围与背景
 ├── progress.md         已完成的里程碑和版本
