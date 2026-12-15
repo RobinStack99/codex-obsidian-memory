@@ -26,7 +26,7 @@ if sys.platform == "win32" or sys.version_info < (3, 9):
 
 import fcntl
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 HOME = Path.home()
 CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").expanduser().resolve()
 APP = CODEX / "codex-obsidian-memory"
@@ -523,6 +523,27 @@ def load(folder, root):
         return excerpt(warning + result, MAX_CONTEXT)
 
 
+def command_args(command):
+    """Parse a POSIX hook command as data, without running it."""
+    if not isinstance(command, str) or "\x00" in command:
+        return []
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return []
+
+
+def hook_args(event):
+    return ["-I", str(BIN), "hook", event]
+
+
+def valid_binding(event, command):
+    # The interpreter used for the original installation can differ from
+    # the one running the CLI or upgrading it. The script and event must match.
+    args = command_args(command)
+    return bool(args) and Path(args[0]).is_absolute() and args[1:] == hook_args(event)
+
+
 def installed():
     check_file(SETTINGS)
     settings = read_json(SETTINGS)
@@ -530,7 +551,7 @@ def installed():
             or not isinstance(settings.get("projects"), list)
             or not isinstance(settings.get("commands"), dict)
             or set(settings["commands"]) != set(EVENTS)
-            or not all(isinstance(cmd, str) and str(BIN) in cmd for cmd in settings["commands"].values())
+            or not all(valid_binding(event, settings["commands"][event]) for event in EVENTS)
             or not isinstance(settings.get("vault"), str)
             or not Path(settings["vault"]).is_absolute()):
         raise MemoryErrorCLI("Missing or invalid settings. Run install from the downloaded source.")
@@ -538,7 +559,7 @@ def installed():
 
 
 def bindings():
-    return {event: shlex.join([sys.executable, "-I", str(BIN), "hook", event]) for event in EVENTS}
+    return {event: shlex.join([sys.executable, *hook_args(event)]) for event in EVENTS}
 
 
 def merge_hooks(data, previous, commands):
@@ -561,7 +582,7 @@ def merge_hooks(data, previous, commands):
                 if previous.get(event) and command == previous[event] and handler.get("type") == "command":
                     continue
                 if commands and isinstance(command, str) and (
-                    str(BIN) in command or "obsidian-memory/load_memory.py" in command
+                    str(BIN) in command_args(command) or "obsidian-memory/load_memory.py" in command
                     or "obsidian-memory/save_memory.py" in command
                 ):
                     raise MemoryErrorCLI("Another memory hook is installed. Resolve the conflict first.")

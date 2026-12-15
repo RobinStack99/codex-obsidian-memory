@@ -4,14 +4,16 @@
 
 Codex 每轮回复结束时，把简短的交接笔记保存为本地 Markdown。下次打开项目时，自动恢复相关记录。你可以用 Obsidian 或任意文本编辑器查看和修改笔记。
 
-[下载 v0.1.0](https://github.com/RobinStack99/codex-obsidian-memory/releases/tag/v0.1.0) · [查看源码](./codex_memory.py) · [直接阅读实战文章](#一页交接笔记)
+[下载 v0.1.1](https://github.com/RobinStack99/codex-obsidian-memory/releases/tag/v0.1.1) · [查看源码](./codex_memory.py) · [直接阅读实战文章](#一页交接笔记)
 
 ## 一条命令安装
 
 适用于 **macOS 和 Linux**，需要 Bash 或 Zsh、Python 3.9+、curl 和 shasum，建议安装 Git。请在**要启用记忆的项目目录**里运行，使用长期保留的 Python 环境。命令会先校验指定版本的下载文件，再执行安装。无需管理员权限、API 密钥或第三方 Python 包。
 
+**从 v0.1.0 升级** · 如果用户主目录含英文单引号，旧版可能提示 `Missing or invalid settings`。在原来启用记忆的项目中直接运行下方命令，无需先卸载旧版。新版会沿用现有笔记库和项目列表，之前未写入的记录无法自动补回。
+
 ```sh
-(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.1.0/codex_memory.py -o "$f" && echo "d8c71c6fafff45f892445e58e8c8811c208d79bad5cc2589e0ff177116f0f0be  $f" | shasum -a 256 -c - && python3 -I "$f" install)
+(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.1.1/codex_memory.py -o "$f" && echo "be09e5f96fa95bf7b8355d625b87c3860581423aed0f1a3410cd427dcf65aac0  $f" | shasum -a 256 -c - && python3 -I "$f" install)
 ```
 
 1. 重启 Codex，在命令行客户端输入 `/hooks`，查看三条新命令，确认后再信任。安装程序不会自动授权。详见 [Codex 官方 Hook 文档](https://developers.openai.com/codex/hooks/)。
@@ -61,7 +63,7 @@ python3 -I ~/Downloads/codex_memory.py install --vault "$HOME/Notes" --project "
 > [!WARNING]
 > 脚本本身不发起网络请求，恢复的文字可能会通过 Codex 进入模型服务商的上下文。自动脱敏有局限。请使用项目目录之外的私人笔记库，处理敏感任务前停用记忆。项目标识依赖本地路径，移动目录后需重新启用。同一工作区的不同分支共用笔记。
 
-**版本说明** · v0.1.0 是预览版，附带的[隔离测试](./test_codex_memory.py)尚未在本次发布中执行。
+**版本说明** · v0.1.1 是预览版，附带的[隔离测试](./test_codex_memory.py)尚未在本次发布中执行。
 
 ---
 

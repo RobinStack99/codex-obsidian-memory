@@ -4,14 +4,16 @@
 
 Save a short Markdown handoff when Codex finishes a response. Bring the relevant notes back when you reopen a project. Read and edit them in Obsidian or any text editor.
 
-[Download v0.1.0](https://github.com/RobinStack99/codex-obsidian-memory/releases/tag/v0.1.0) · [Inspect the source](./codex_memory.py) · [Jump to the walkthrough](#the-handoff-that-matters)
+[Download v0.1.1](https://github.com/RobinStack99/codex-obsidian-memory/releases/tag/v0.1.1) · [Inspect the source](./codex_memory.py) · [Jump to the walkthrough](#the-handoff-that-matters)
 
 ## Install in one command
 
 Use Bash or Zsh on **macOS or Linux** with Python 3.9+, curl and shasum. Git is recommended. Run this **from the project you want to enable**, using a persistent Python installation. The command verifies the versioned download before running it. No package manager, API key or administrator access is needed.
 
+**Upgrading from v0.1.0?** If your home directory contains an apostrophe and the CLI reports `Missing or invalid settings`, run the command below from an enabled project. Skip the old uninstall step. The new installer reuses your vault and project list. It cannot recover checkpoints that were never written.
+
 ```sh
-(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.1.0/codex_memory.py -o "$f" && echo "d8c71c6fafff45f892445e58e8c8811c208d79bad5cc2589e0ff177116f0f0be  $f" | shasum -a 256 -c - && python3 -I "$f" install)
+(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.1.1/codex_memory.py -o "$f" && echo "be09e5f96fa95bf7b8355d625b87c3860581423aed0f1a3410cd427dcf65aac0  $f" | shasum -a 256 -c - && python3 -I "$f" install)
 ```
 
 1. Restart Codex. In the CLI, open `/hooks` and review the three new commands before trusting them. See [Codex hook review](https://developers.openai.com/codex/hooks/). The installer never grants itself trust.
@@ -61,7 +63,7 @@ English and Chinese labels work. The generated headings are English. Reserve `AD
 > [!WARNING]
 > The script makes no network requests. Restored text **can reach your model provider** through Codex. Filters are best effort. Use a private vault outside the project and disable memory before sensitive tasks. Project IDs depend on the local path. Moving a checkout requires enabling it again. Different branches of the same checkout share notes.
 
-**Release status** · v0.1.0 is a preview. The [isolated tests](./test_codex_memory.py) are included and have not been run for this release.
+**Release status** · v0.1.1 is a preview. The [isolated tests](./test_codex_memory.py) are included and have not been run for this release.
 
 ---
 
