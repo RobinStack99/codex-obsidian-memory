@@ -32,7 +32,7 @@ if WINDOWS:
 else:
     import fcntl
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 HOME = Path.home().resolve()
 CODEX = Path(os.environ.get("CODEX_HOME") or HOME / ".codex").expanduser().resolve()
 CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude").expanduser().resolve()
@@ -680,10 +680,9 @@ def previous_install():
             "projects": {key: ["codex"] for key in old["projects"]}}
 
 
-def matches(item, expected):
-    if not expected or item.get("type") != "command":
-        return False
-    return all(item.get(k) == expected.get(k) for k in ("command", "args", "commandWindows", "shell"))
+def managed_group(group, expected):
+    """A matcher or edited command option belongs to the user. Never discard it."""
+    return expected is not None and group == {"hooks": [expected]}
 
 
 def merge_config(client, data, old, new):
@@ -697,19 +696,22 @@ def merge_config(client, data, old, new):
         expected = None
         if client in old.get("configs", {}):
             if old.get("migrating"):
-                expected = {"command": old["migrating"][event]}
+                expected = {"type": "command", "command": old["migrating"][event], "timeout": 20,
+                            "statusMessage": ("Restore" if event == "SessionStart" else "Save") + " project memory"}
             else:
                 expected = handler(client, event, old["python"], old["codex_shell"])
         result = []
         for group in groups:
             if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
                 raise MemoryErrorCLI(f"Unsupported {event} entry.")
-            keep = []
+            if managed_group(group, expected):
+                continue
+            if expected and old.get("migrating") and managed_group(
+                    group, {"type": "command", "command": expected["command"]}):
+                continue
             for item in group["hooks"]:
                 if not isinstance(item, dict):
                     raise MemoryErrorCLI("Invalid hook entry.")
-                if matches(item, expected) and set(group) == {"hooks"}:
-                    continue
                 if item.get("type") == "command":
                     raw = " ".join(str(item.get(k, "")) for k in ("command", "commandWindows"))
                     raw = raw.replace("\\", "/").replace("''", "'")
@@ -719,9 +721,7 @@ def merge_config(client, data, old, new):
                                 "/.local/bin/codex-memory", "obsidian-memory/load_memory.py",
                                 "obsidian-memory/save_memory.py"))):
                         raise MemoryErrorCLI(f"Conflicting memory command in {client} {event}. Review it first.")
-                keep.append(item)
-            if keep or not group["hooks"]:
-                result.append({**group, "hooks": keep})
+            result.append(group)
         if client in new.get("configs", {}):
             result.append({"hooks": [handler(client, event, new["python"], new["codex_shell"])]})
         if result:
@@ -839,9 +839,13 @@ def configure(args, root):
             step(3, "check bindings", client + (" register" if client in new.get("configs", {}) else " remove"))
             before = snapshot(path)
             data = parse_config(before if before is not None else "{}", client)
-            updated = merge_config(client, data, old, new)
-            if before is not None or updated:
-                changes.append((path, before, dump(updated), False))
+            original = dump(data)
+            updated = dump(merge_config(client, data, old, new))
+            if original != updated:
+                changes.append((path, before, updated, False))
+            else:
+                step(3, "check bindings", client + " unchanged, keep original formatting")
+                changes.append((path, before, before, False))
         changes.append((SETTINGS, old_settings, dump(new) if new else None, False))
         step(3, "validate configuration", f"{len(targets)} client files checked")
         if not remove:
@@ -852,6 +856,7 @@ def configure(args, root):
         backup_dir = APP / "backups" / str(time.time_ns())
         for path, before, after, executable in changes:
             if before is not None and before != after and not executable:
+                ensure_dir(backup_dir.parent)
                 ensure_dir(backup_dir)
                 label = next((name for name in targets if path == CONFIGS[name]),
                              "legacy" if path == OLD_SETTINGS else "tool")
@@ -872,17 +877,21 @@ def configure(args, root):
 
 
 def doctor(settings, root):
-    checks = {"Vault writable": os.access(settings["vault"], os.W_OK | os.X_OK),
+    vault = Path(settings["vault"])
+    checks = {"Vault writable": vault.is_dir() and not linked(vault) and os.access(vault, os.W_OK | os.X_OK),
               "CLI integrity": checksum(read_note(BIN)) == settings["digest"],
               "Python exists": Path(settings["python"]).is_file(),
               "Project enabled": identity(root) in settings["projects"]}
     for client, config in settings["configs"].items():
-        data = read_json(Path(config)).get("hooks", {})
+        checks[f"{client} config location"] = Path(config) == CONFIGS[client]
+        data = parse_config(snapshot(Path(config)) or "{}", client).get("hooks", {})
         for event in EVENTS[client]:
             expected = handler(client, event, settings["python"], settings["codex_shell"])
-            checks[f"{client} {event}"] = sum(1 for group in data.get(event, []) for item in group.get("hooks", [])
-                                              if matches(item, expected)) == 1
+            groups = data.get(event, []) if isinstance(data, dict) else []
+            checks[f"{client} {event}"] = (isinstance(groups, list) and
+                                          sum(managed_group(group, expected) for group in groups) == 1)
     for label, ok in checks.items():
+        step(4, "inspect " + label, "ok" if ok else "needs attention", logging.INFO if ok else logging.WARNING)
         print(f"{'OK' if ok else 'CHECK'}  {label}")
     print("Enabled here:", ", ".join(settings["projects"].get(identity(root), [])) or "no automatic hooks")
     print("Check trust separately in each client.")

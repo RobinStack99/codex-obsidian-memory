@@ -1,6 +1,6 @@
 # Agent Memory for Codex, Claude Code and Gemini CLI
 
-**English** · [简体中文](./README.zh-CN.md) · [v0.2.0 preview](https://github.com/RobinStack99/codex-obsidian-memory/releases/tag/v0.2.0) · [Source](./codex_memory.py) · [Handoff template](./current.md)
+**English** · [简体中文](./README.zh-CN.md) · [v0.2.1 stable](https://github.com/RobinStack99/codex-obsidian-memory/releases/tag/v0.2.1) · [Source](./codex_memory.py) · [Handoff template](./current.md)
 
 Track down a missing CSV row in Codex. Open the same checkout tomorrow in Claude Code and start with the failing page number and the next query to try. Both clients read the same local Markdown notes. Edit them in Obsidian or any text editor.
 
@@ -15,18 +15,18 @@ Track down a missing CSV row in Codex. Open the same checkout tomorrow in Claude
 
 Run **inside the project you want to enable** with a persistent Python 3.9+ installation. The installer checks the download's SHA-256. No admin rights, Python packages, Obsidian plugins or API keys required. Use a recent client with hooks enabled. Claude Code needs command hooks with `args`.
 
-On first install, the script detects `codex`, `claude` and `gemini` on PATH. **Each detected client will be able to read this project's notes** once its hooks are trusted. Without a match you get the standalone CLI. To choose explicitly, append `--clients codex,claude` or `--clients manual` to the Python `install` invocation below, inside the surrounding shell block. On Windows use the Python launcher, or substitute `python` for `py -3` if needed. On macOS and Linux you need curl.
+On first install, the script detects `codex`, `claude` and `gemini` on PATH. **Each detected client will be able to read this project's notes** once its hooks are trusted. Without a match you get the standalone CLI. To choose explicitly, append `--clients codex,claude` or `--clients manual` to the Python `install` invocation below, inside the surrounding shell block. PowerShell looks for `py.exe` first and falls back to `python.exe`. On macOS and Linux you need curl.
 
 ### Windows 10 / 11 · PowerShell
 
 ```powershell
-& { $ErrorActionPreference='Stop'; $f=[IO.Path]::GetTempFileName(); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.0/codex_memory.py' -OutFile $f; if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne '17ff461395940506faab9958ddcb3dcf039089a94b095ce734adfc1ef46acea3') { throw 'SHA256 mismatch' }; py -3 -I $f install; if ($LASTEXITCODE -ne 0) { throw 'Install failed' } } finally { Remove-Item -LiteralPath $f -Force } }
+& { $ErrorActionPreference='Stop'; $f=[IO.Path]::GetTempFileName(); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.1/codex_memory.py' -OutFile $f; if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne 'd047c56b8031b15c0faeff00a8e39f089415c9da237523a4b3e3dcc911402edd') { throw 'SHA256 mismatch' }; $exe='python.exe'; $opts=@('-I'); if (Get-Command py.exe -ErrorAction SilentlyContinue) { $exe='py.exe'; $opts=@('-3','-I') }; & $exe @opts $f install; if ($LASTEXITCODE -ne 0) { throw 'Install failed' } } finally { Remove-Item -LiteralPath $f -Force } }
 ```
 
 ### macOS / Linux · Bash / Zsh
 
 ```sh
-(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.0/codex_memory.py -o "$f" && python3 -I -c 'import hashlib,sys; sys.exit(0 if hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()=="17ff461395940506faab9958ddcb3dcf039089a94b095ce734adfc1ef46acea3" else "SHA256 mismatch")' "$f" && python3 -I "$f" install)
+(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.1/codex_memory.py -o "$f" && python3 -I -c 'import hashlib,sys; sys.exit(0 if hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()=="d047c56b8031b15c0faeff00a8e39f089415c9da237523a4b3e3dcc911402edd" else "SHA256 mismatch")' "$f" && python3 -I "$f" install)
 ```
 
 Restart selected clients and review hook permissions, including `/hooks` in Codex. The installer never grants trust. Open `~/Agent Memory Vault` in Obsidian after installation, or set `OBSIDIAN_VAULT` before the first install. The first save creates `Agent Memory/projects/<name>-<hash>/current.md`.
@@ -36,10 +36,17 @@ Restart selected clients and review hook permissions, including `/hooks` in Code
 From the same checkout, save a checkpoint and read it back. Start a fresh session in another enabled client to see the handoff.
 
 ```powershell
-function amem { py -3 -I "$HOME\.local\bin\agent-memory.py" @args }
+function amem {
+    $exe = 'python.exe'
+    $opts = @('-I')
+    if (Get-Command py.exe -ErrorAction SilentlyContinue) { $exe = 'py.exe'; $opts = @('-3','-I') }
+    $cli = "$HOME\.local\bin\agent-memory.py"
+    if ($MyInvocation.ExpectingInput) { $input | & $exe @opts $cli @args }
+    else { & $exe @opts $cli @args }
+}
 amem doctor
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
-'{"Goal":"Find the missing row","Status":"Page two is empty","Next":"Check the cursor"}' | py -3 -I "$HOME\.local\bin\agent-memory.py" save --json
+'{"Goal":"Find the missing row","Status":"Page two is empty","Next":"Check the cursor"}' | amem save --json
 amem load
 ```
 
@@ -63,6 +70,8 @@ amem load
 | `amem status` / `amem doctor` | Show the folder and scope, or check installation and hook registration. Check trust in each client separately. |
 | `amem uninstall` | Remove managed commands, tool settings and installed scripts. Keep notes, unrelated hooks and backups. |
 
+**Upgrading from the v0.2.0 preview** · Run the same installer in an enabled project. Omit `--clients` to keep the current project permissions. Check `amem doctor` after the upgrade. If you edited a managed hook, review your changes before reinstalling or uninstalling. Unchanged client files retain their original formatting.
+
 **Upgrading from 0.1.x** · Run the installer above without uninstalling. It reuses the vault, `Codex Memory` folder, enabled project list and `codex-memory` alias. Upgrades retain the existing client selection by default. Run `amem install --clients codex,claude` to add Claude Code here. Run `amem enable` from another project only if you want it to share too.
 
 **Offline or custom setup** · Download [codex_memory.py](./codex_memory.py) and run `python3 -I /path/to/codex_memory.py install --project /path/to/project --vault /path/to/notes --clients claude` with your own paths. On native Windows use `py -3`. Windows Codex defaults to PowerShell. If your Codex host runs cmd.exe, use `--codex-shell cmd` at installation.
@@ -83,9 +92,13 @@ The script looks for labeled lines in assistant replies. With no labels, automat
 English and Chinese labels work. The generated headings are English. Reserve `ADR:` for an accepted decision. Use one `Incident:` per handoff to associate `Impact:`, `Cause:`, `Fix:` and `Verification:` unambiguously.
 
 > [!WARNING]
-> The tool itself makes no network requests. Each enabled client **can send restored notes to its model provider**. Filtering is best effort. Keep a private vault outside the project and disable memory before sensitive work. Path-based project IDs separate checkouts, even across computers. Branches in the same checkout share notes. Re-enable after moving a project.
+> The tool itself makes no network requests. Each enabled client **can send restored notes to its model provider**. Filtering is best effort. Keep a private vault outside the project and disable memory before sensitive work. Project IDs depend on local paths. The tool does not sync notes across computers. Branches in the same checkout share notes. Re-enable after moving a project.
 
-[Isolated tests](./test_codex_memory.py) · The original Codex walkthrough follows.
+## Verification
+
+[Run isolated checks manually](https://github.com/RobinStack99/codex-obsidian-memory/actions/workflows/regression.yml) on Windows and Linux, or run `python -I test_codex_memory.py -v` from a local clone. The [tests](./test_codex_memory.py) use temporary profiles and synthetic hook events. The preview upgrade check requires Git history through v0.2.0. ZIP downloads omit that history. No workflow runs on push or pull request.
+
+The original Codex walkthrough follows.
 
 ---
 

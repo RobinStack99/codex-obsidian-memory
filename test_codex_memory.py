@@ -282,6 +282,76 @@ class MemoryCLI(unittest.TestCase):
         self.assertEqual(self.registered("claude", "SessionStart"), {})
         self.assertIn("second", self.registered("codex", "SessionStart")["hookSpecificOutput"]["additionalContext"])
 
+    def test_modified_handler_options_are_preserved(self):
+        self.install("codex,claude,gemini")
+        path = self.home / ".claude/settings.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["hooks"]["Stop"][0]["hooks"][0]["timeout"] = 42
+        path.write_text(json.dumps(config), encoding="utf-8")
+        originals = {p: p.read_bytes() for p in (self.hooks, self.bin, path, self.home / ".gemini/settings.json")}
+        self.assertIn("CHECK  claude Stop", self.cli("doctor", expected=1))
+        self.cli("install", source=True, expected=1)
+        self.cli("uninstall", expected=1)
+        for p, content in originals.items():
+            self.assertEqual(p.read_bytes(), content)
+
+    def test_noop_reinstall_preserves_client_file_bytes(self):
+        self.install()
+        config = json.loads(self.hooks.read_text(encoding="utf-8"))
+        original = b"\xef\xbb\xbf" + json.dumps(config).encode() + b"\r\n"
+        self.hooks.write_bytes(original)
+        self.cli("install", source=True)
+        self.assertEqual(self.hooks.read_bytes(), original)
+        self.cli("doctor")
+        self.cli("uninstall")
+
+    def test_v020_upgrade(self):
+        """Use the exact Git blob of the published preview, without a network request."""
+        import hashlib
+        if not (SOURCE.parent / ".git").exists():
+            self.skipTest("Requires repository history including v0.2.0")
+        preview = subprocess.run(
+            ["git", "show", "ee297875d9c4f73dbbf62f8793c7a769fce5f604:codex_memory.py"],
+            cwd=SOURCE.parent, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+        if preview.returncode:
+            self.skipTest("Fetch the v0.2.0 history for the upgrade check")
+        self.assertEqual(hashlib.sha256(preview.stdout).hexdigest(),
+                         "17ff461395940506faab9958ddcb3dcf039089a94b095ce734adfc1ef46acea3")
+        old = self.home / "preview.py"
+        old.write_bytes(preview.stdout)
+        subprocess.run([sys.executable, "-I", str(old), "install", "--clients", "codex,claude,gemini",
+                        "--vault", str(self.vault)], env=self.env, cwd=self.project, capture_output=True,
+                       check=True, timeout=30)
+        self.cli("enable", "--clients", "codex,claude")
+        note = Path(self.cli("save", text="Goal: 预览版交接").strip())
+        original = note.read_bytes()
+        self.cli("install", source=True)
+        self.assertEqual(self.cli("--version").strip(), "0.2.1")
+        self.cli("doctor")
+        self.assertEqual(self.registered("gemini", "SessionStart"), {})
+        self.assertIn("预览版交接", self.registered("claude", "SessionStart")["hookSpecificOutput"]["additionalContext"])
+        self.cli("uninstall")
+        self.assertEqual(note.read_bytes(), original)
+        self.assertEqual(json.loads(self.hooks.read_text(encoding="utf-8")), self.original)
+
+    def test_host_shell_selection(self):
+        self.configure_home(self.home / "A's home 中文")
+        self.cli("install", "--clients", "codex", "--codex-shell", "cmd", "--vault", str(self.vault), source=True)
+        if os.name == "nt":
+            binding = json.loads(self.hooks.read_text(encoding="utf-8"))["hooks"]["Stop"][-1]["hooks"][0]
+            event = {"hook_event_name": "Stop", "cwd": str(self.project), "last_assistant_message": "Next: 中文交接"}
+            proc = subprocess.run('cmd.exe /d /s /c "' + binding["command"] + '"', env=self.env,
+                                  cwd=self.project, capture_output=True, timeout=25, encoding="utf-8",
+                                  input=json.dumps(event))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        else:
+            self.registered("codex", "Stop", last_assistant_message="Next: 中文交接")
+        self.assertIn("中文交接", self.cli("load"))
+        self.cli("install", "--codex-shell", "powershell", source=True)
+        self.assertIn("中文交接", self.registered("codex", "SessionStart")["hookSpecificOutput"]["additionalContext"])
+        self.cli("uninstall")
+
+
     def test_concurrent_clients(self):
         import concurrent.futures
         self.install("codex,claude,gemini")
