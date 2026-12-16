@@ -984,11 +984,17 @@ def run(args):
     elif action == "save":
         if sys.stdin.isatty():
             raise MemoryErrorCLI("Pipe labeled text or a JSON object into save.")
-        text = sys.stdin.read(100001)
+        # Windows PowerShell pipelines may prefix UTF-8 text with a BOM.
+        text = sys.stdin.read(100002).removeprefix("\ufeff")
         if len(text) > 100000:
             raise MemoryErrorCLI("Use a shorter handoff (100000 characters maximum).")
         if args.json:
-            obj = json.loads(text)
+            try:
+                obj = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise MemoryErrorCLI(
+                    f"Invalid JSON on stdin at line {exc.lineno}, column {exc.colno}. No notes written."
+                ) from None
             if not isinstance(obj, dict) or not all(key.casefold() in ALIASES and isinstance(v, str)
                                                     for key, v in obj.items()):
                 raise MemoryErrorCLI("Use a JSON object mapping known labels to strings.")

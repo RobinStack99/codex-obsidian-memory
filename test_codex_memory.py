@@ -232,6 +232,16 @@ class MemoryCLI(unittest.TestCase):
         self.cli("save", "--json", text='{"unrecognized":1}', expected=1)
         self.cli("uninstall")
 
+    def test_windows_utf8_pipeline(self):
+        self.install("manual")
+        text = '\ufeff{"Goal":"跨客户端交接"}\r\n'
+        self.assertTrue(json.loads(self.cli("save", "--json", text=text))["saved"])
+        self.cli("save", text="\ufeffNext: 检查游标\r\n")
+        restored = json.loads(self.cli("load", "--json"))["context"]
+        self.assertIn("跨客户端交接", restored)
+        self.assertIn("检查游标", restored)
+        self.cli("save", "--json", text='\ufeff{"Goal":', expected=1)
+
     def test_multi_client_conflict_is_atomic(self):
         bad = self.home / ".gemini/settings.json"
         bad.parent.mkdir()

@@ -20,13 +20,13 @@
 ### Windows 10 / 11 · PowerShell
 
 ```powershell
-& { $ErrorActionPreference='Stop'; $f=[IO.Path]::GetTempFileName(); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.1/codex_memory.py' -OutFile $f; if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne 'd047c56b8031b15c0faeff00a8e39f089415c9da237523a4b3e3dcc911402edd') { throw 'SHA256 mismatch' }; $exe='python.exe'; $opts=@('-I'); if (Get-Command py.exe -ErrorAction SilentlyContinue) { $exe='py.exe'; $opts=@('-3','-I') }; & $exe @opts $f install; if ($LASTEXITCODE -ne 0) { throw 'Install failed' } } finally { Remove-Item -LiteralPath $f -Force } }
+& { $ErrorActionPreference='Stop'; $f=[IO.Path]::GetTempFileName(); try { Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.1/codex_memory.py' -OutFile $f; if ((Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -ne 'fd160005df8aa8639dde528937c8f56082f9fb3fb8717ca4563db8978c4caa5b') { throw 'SHA256 mismatch' }; $exe='python.exe'; $opts=@('-I'); if (Get-Command py.exe -ErrorAction SilentlyContinue) { $exe='py.exe'; $opts=@('-3','-I') }; & $exe @opts $f install; if ($LASTEXITCODE -ne 0) { throw 'Install failed' } } finally { Remove-Item -LiteralPath $f -Force } }
 ```
 
 ### macOS / Linux · Bash / Zsh
 
 ```sh
-(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.1/codex_memory.py -o "$f" && python3 -I -c 'import hashlib,sys; sys.exit(0 if hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()=="d047c56b8031b15c0faeff00a8e39f089415c9da237523a4b3e3dcc911402edd" else "SHA256 mismatch")' "$f" && python3 -I "$f" install)
+(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/RobinStack99/codex-obsidian-memory/v0.2.1/codex_memory.py -o "$f" && python3 -I -c 'import hashlib,sys; sys.exit(0 if hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()=="fd160005df8aa8639dde528937c8f56082f9fb3fb8717ca4563db8978c4caa5b" else "SHA256 mismatch")' "$f" && python3 -I "$f" install)
 ```
 
 安装后重启所选客户端，分别检查 Hook 权限。Codex 中可用 `/hooks` 检查。安装器不会自动授予信任。在 Obsidian 中打开 `~/Agent Memory Vault`，也可在首次安装前设置 `OBSIDIAN_VAULT`。首次有效保存后会生成 `Agent Memory/projects/<项目名>-<哈希>/current.md`。
